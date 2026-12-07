@@ -1,29 +1,19 @@
 {
 	"$var": {
-		"gh": "https://github.com/fcbyk/lansend/releases/latest/download",
-		"url": {
-			"darwin-arm64": "${gh}/lansend-darwin-arm64.tar.gz",
-			"darwin-x86_64": "${gh}/lansend-darwin-x86_64.tar.gz",
-			"linux-arm64": "${gh}/lansend-linux-arm64.tar.gz",
-			"linux-x86_64": "${gh}/lansend-linux-x86_64.tar.gz",
-			"windows-x64": "${gh}/lansend-windows-x64.zip"
-		}
+		"github": "https://github.com/fcbyk/slide/releases/download/dist",
+		"version": "2026.6.27"
 	},
 	"$deps": {
-		"files": [
-			{
-				"name": "bin",
-				"src": "${url}",
-				"extract": true
-			}
+		"pip": [
+			"${github}/slide-${version}-py3-none-any.whl"
 		]
 	},
 	"$paths": [
-		"${deps_dir}/bin"
+		"${deps_pip_bin}"
 	],
-	"lansend": {
-		"$cmd": "lansend ${args}",
+	"slide": {
 		"$mode": "silent",
-		"$desc": "Start a local web server for sharing files over LAN"
+		"$cmd": "python -m slide.cli ${args}",
+		"$desc": "control slides via mobile web page"
 	}
 }
