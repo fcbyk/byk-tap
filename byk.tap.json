@@ -1,4 +1,6 @@
 {
     "lansend":"alias/lansend.byk.json",
-    "slide":"alias/slide.byk.json"
+    "slide":"alias/slide.byk.json",
+    "jiahao":"scripts/jiahao.py",
+    "popup":"scripts/popup.py"
 }
