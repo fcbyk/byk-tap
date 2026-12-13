@@ -18,7 +18,7 @@
 用法:
     python dy.py                      # 交互式粘贴链接
     python dy.py <链接/分享文案/作品ID>
-    python dy.py --set-cookie         # 保存浏览器 Cookie（必需）
+    python dy.py --set-cookie         # 用默认程序打开 dy.txt，粘贴并保存浏览器 Cookie（必需）
     python dy.py --show-config
     python dy.py -d ./out <链接>       # -d 只对本次生效，默认存到系统下载目录
     python dy.py -h                   # 查看全部选项
@@ -31,10 +31,12 @@ from __future__ import annotations
 import argparse
 import asyncio
 import hashlib
+import os
 import random
 import re
 import secrets
 import struct
+import subprocess
 import sys
 import time
 from collections.abc import Iterable, Mapping, Sequence
@@ -952,6 +954,33 @@ def write_cookie(cookie: str) -> None:
 _UIFID_HINTS = ("uifid", "signature", "argus")
 
 
+def _response_summary(response: httpx.Response) -> str:
+    """失败响应的可读摘要：状态码、内容类型、日志 ID 和响应体片段。"""
+    body = response.text.strip()
+    content_type = response.headers.get("content-type", "未知类型")
+    lines = [f"HTTP {response.status_code} · {content_type} · {len(response.content)} 字节"]
+    log_id = response.headers.get("x-tt-logid")
+    if log_id:
+        lines.append(f"x-tt-logid: {log_id}")
+    lines.append(f"内容: {body[:300] if body else '（空响应体）'}")
+    return "\n".join(lines)
+
+
+def _failure_hint(response: httpx.Response) -> str:
+    """按状态码和响应内容给出下一步动作。"""
+    status = response.status_code
+    body = response.text.lower()
+    if status in (403, 444):
+        if any(word in body for word in _UIFID_HINTS):
+            return "Cookie 里缺少 UIFID_TEMP / s_v_web_id，或已过期，请重新运行 dy.py --set-cookie"
+        return "平台拒绝了请求，通常是风控：换网络或代理、隔几分钟再试"
+    if status == 429:
+        return "请求太频繁，等一会儿再试"
+    if status >= 500:
+        return "服务端不可用，多为出口 IP 被风控或抖音侧故障，换网络或代理后重试"
+    return ""
+
+
 class DouyinWebCrawler:
     """抖音作品详情请求。"""
 
@@ -1000,25 +1029,21 @@ class DouyinWebCrawler:
                 ) from exc
 
         if response.status_code != 200:
-            body = response.text.strip()[:200]
-            hint = ""
-            if response.status_code in (403, 444) and any(
-                word in body.lower() for word in _UIFID_HINTS
-            ):
-                hint = (
-                    "\n平台拒绝了签名：Cookie 里缺少 UIFID_TEMP / s_v_web_id，"
-                    "或 Cookie 已过期。请在已登录的浏览器里重新复制完整 Cookie。"
-                )
-            raise APIResponseError(
-                "抖音接口返回 HTTP {0}：{1}{2}".format(response.status_code, body, hint)
-            )
+            message = "抖音接口请求失败\n" + _response_summary(response)
+            hint = _failure_hint(response)
+            if hint:
+                message += f"\n\n提示：{hint}"
+            raise APIResponseError(message)
 
         try:
             return response.json()
         except ValueError as exc:
-            raise APIResponseError(
-                "解析抖音接口响应失败，返回内容不是 JSON：{0}".format(response.text[:200])
-            ) from exc
+            message = "抖音接口没有返回 JSON\n" + _response_summary(response)
+            if response.text.strip():
+                message += "\n\n提示：返回的是网页内容，大概率是验证页或错误页，换网络或代理后重试"
+            else:
+                message += "\n\n提示：响应体为空，通常是被风控或边缘节点拦截，换网络或代理后重试"
+            raise APIResponseError(message) from exc
 
     async def fetch_one_video(self, aweme_id: str):
         """获取单个作品数据。"""
@@ -1041,16 +1066,12 @@ _COOKIE_HELP = (
     "获取方式:\n"
     "  1. 浏览器打开 https://www.douyin.com 并登录（或保持游客状态）\n"
     "  2. F12 → Network → 任选一个请求 → 复制 Request Headers 里的完整 Cookie\n"
-    "  3. 使用 --set-cookie 选项，然后直接回车从剪贴板读取\n"
-    "     （也可以把 Cookie 粘到提示符后回车，两种情况都不会进命令历史）\n\n"
+    "  3. 运行 python dy.py --set-cookie，会用默认程序打开 dy.txt，\n"
+    "     把 Cookie 粘进去保存，回到终端回车即可\n"
+    "     （不支持把 Cookie 当命令行参数传入）\n\n"
     "[dim]Cookie 里必须包含 UIFID_TEMP（登录后可能叫 UIFID）和 s_v_web_id，"
     "它们是签名 x-secsdk-web-signature 的输入，无法本地生成[/dim]"
 )
-
-
-def _looks_like_cookie(text: str) -> bool:
-    """粗略判断一段文本是不是 Cookie（而不是被误粘的链接或作品 ID）。"""
-    return "=" in text and not text.lower().startswith("http")
 
 
 #: 终端粘贴时可能混进来的 ANSI 转义序列与控制字符。
@@ -1066,86 +1087,53 @@ def _normalize_cookie(text: str) -> str:
     return "; ".join(line for line in lines if line).strip()
 
 
-def _read_clipboard() -> str:
-    """读取 Windows 剪贴板文本（其他平台返回空串）。"""
-    if sys.platform != "win32":
-        return ""
-    import ctypes
-
-    user32, kernel32 = ctypes.windll.user32, ctypes.windll.kernel32
-    user32.GetClipboardData.restype = ctypes.c_void_p
-    kernel32.GlobalLock.restype = ctypes.c_void_p
-    kernel32.GlobalLock.argtypes = [ctypes.c_void_p]
-    kernel32.GlobalUnlock.argtypes = [ctypes.c_void_p]
-    if not user32.OpenClipboard(None):
-        return ""
-    try:
-        handle = user32.GetClipboardData(13)  # CF_UNICODETEXT
-        if not handle:
-            return ""
-        pointer = kernel32.GlobalLock(handle)
-        if not pointer:
-            return ""
-        try:
-            return ctypes.wstring_at(pointer)
-        finally:
-            kernel32.GlobalUnlock(handle)
-    finally:
-        user32.CloseClipboard()
-
-
-def _has_pending_input() -> bool:
-    """控制台输入缓冲区里是否还有没读完的内容（粘贴的多行就躺在那里）。"""
+def _open_in_editor(path: Path) -> bool:
+    """用系统默认程序打开文件，成功返回 True。"""
     if sys.platform == "win32":
-        import msvcrt
-
         try:
-            return msvcrt.kbhit()
-        except Exception:
+            os.startfile(path)
+            return True
+        except OSError:
             return False
+    opener = "open" if sys.platform == "darwin" else "xdg-open"
     try:
-        import select
-
-        return bool(select.select([sys.stdin], [], [], 0)[0])
-    except Exception:
+        subprocess.Popen(
+            [opener, str(path)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+        )
+        return True
+    except OSError:
         return False
 
 
-def _read_cookie_lines() -> str:
-    """读取粘贴进来的 Cookie，把缓冲区里剩余的多行一起读完，避免漏到命令行。"""
+def _edit_cookie_file() -> str:
+    """创建并打开 dy.txt，让用户用默认程序粘贴 Cookie，保存后回车读回。"""
     try:
-        first = input("Cookie: ")
-    except (EOFError, KeyboardInterrupt):
+        COOKIE_PATH.touch(exist_ok=True)
+    except OSError as exc:
+        console.print(f"[red]无法创建 {COOKIE_PATH}：{exc}[/red]")
         return ""
 
-    lines = [first]
-    while _has_pending_input():
-        try:
-            line = input()
-        except (EOFError, KeyboardInterrupt):
-            break
-        if not line.strip():
-            break
-        lines.append(line)
-        if len(lines) > 200:  # 防止异常输入导致死循环
-            break
-    return _normalize_cookie("\n".join(lines))
+    if _open_in_editor(COOKIE_PATH):
+        console.print(
+            f"[dim]已打开 {COOKIE_PATH}[/dim]\n"
+            "[dim]把完整 Cookie 粘进去保存，然后回到终端回车[/dim]"
+        )
+    else:
+        console.print(
+            "[yellow]没能自动打开编辑器，请手动打开这个文件：[/yellow]\n"
+            f"[bold cyan]{COOKIE_PATH}[/bold cyan]"
+        )
 
+    try:
+        input()
+    except (EOFError, KeyboardInterrupt):
+        print()
+        return ""
 
-def _prompt_cookie() -> str:
-    """交互式取 Cookie：优先从剪贴板读，没有内容再让用户粘贴。"""
-    console.print(
-        "[dim]先把完整 Cookie 复制到剪贴板，然后直接回车；"
-        "也可以在这里粘贴（会显示出来，但不会进 shell 历史）[/dim]"
-    )
-    text = _read_cookie_lines()
-    if text:
-        return text
-
-    from_clipboard = _normalize_cookie(_read_clipboard())
-    if from_clipboard:
-        console.print(f"[dim]已从剪贴板读取 {len(from_clipboard)} 个字符[/dim]")
-    return from_clipboard
+    cookie = _normalize_cookie(read_cookie())
+    if not cookie:
+        console.print(f"[red]{COOKIE_PATH} 里没有读到 Cookie[/red]")
+    return cookie
 
 
 def extract_aweme_id(text: str) -> str:
@@ -1233,6 +1221,29 @@ def dedup_qualities(bit_rate: list) -> list[dict]:
     return result
 
 
+def _payload_reason(raw: Any) -> str:
+    """接口 JSON 自带的拒绝原因（有就拼成缩进文本）。"""
+    if raw is None:
+        return "\n[dim]接口返回了空内容[/dim]"
+    if not isinstance(raw, Mapping):
+        return f"\n[dim]返回内容: {raw!r}[/dim]"
+    detail = raw.get("filter_detail")
+    if isinstance(detail, Mapping):
+        detail = detail.get("detail_msg") or detail
+    parts = [
+        f"[dim]{key}: {value}[/dim]"
+        for key, value in (
+            ("status_code", raw.get("status_code")),
+            ("status_msg", raw.get("status_msg")),
+            ("filter_detail", detail),
+        )
+        if value not in (None, "", 0, {}, [])
+    ]
+    if not parts:
+        return "\n[dim]接口没有返回作品数据，可能作品已删除/私密，或被风控[/dim]"
+    return "\n" + "\n".join(parts)
+
+
 async def parse_video(aweme_id: str, cookie: str = ""):
     """解析单个抖音作品，返回展示与下载所需的数据。"""
     crawler = DouyinWebCrawler(cookie=cookie)
@@ -1242,13 +1253,9 @@ async def parse_video(aweme_id: str, cookie: str = ""):
         console.print(f"[red]{exc}[/red]")
         return None
 
-    if not raw or not isinstance(raw, dict) or "aweme_detail" not in raw:
-        console.print("[red]解析失败，请检查 Cookie 是否有效[/red]")
-        return None
-
-    detail = raw["aweme_detail"]
+    detail = raw.get("aweme_detail") if isinstance(raw, dict) else None
     if detail is None:
-        console.print("[red]未获取到作品数据，可能 ID 无效或接口受限[/red]")
+        console.print(f"[red]没有拿到作品数据[/red]{_payload_reason(raw)}")
         return None
 
     aweme_type = detail.get("aweme_type", 0)
@@ -1389,7 +1396,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("input_text", nargs="?", help="链接、分享文案或作品 ID")
     parser.add_argument("-n", "--no-download", action="store_true", help="只解析不下载")
     parser.add_argument(
-        "--set-cookie", action="store_true", help="设置抖音 Cookie；不带值时进入交互粘贴模式"
+        "--set-cookie",
+        action="store_true",
+        help="设置抖音 Cookie：创建并用默认程序打开 dy.txt 编辑",
     )
     parser.add_argument(
         "-d", "--download-dir", metavar="DIR", default=None,
@@ -1425,24 +1434,21 @@ def run(args: argparse.Namespace) -> None:
         console.print(table)
         return
 
-    # --set-cookie: 不带参数时交互式粘贴，避免把长 Cookie 写进命令历史
+    # --set-cookie: 直接编辑 dy.txt，Cookie 不经过命令行也不经过网页
     if args.set_cookie:
-        # 兼容旧写法：--set-cookie "<Cookie>" 时 Cookie 会落到位置参数上
-        inline = _normalize_cookie(input_text or "")
-        if inline and not _looks_like_cookie(inline):
+        if input_text:
             console.print(
-                "[red]--set-cookie 后面跟的不是 Cookie（应为 name=value; name=value 格式）[/red]"
+                "[red]不支持在命令行里传 Cookie[/red]（太长，还会进 shell 历史）\n"
+                "运行 python dy.py --set-cookie，把 Cookie 写进 dy.txt 即可。"
             )
             return
-        cookie_text = inline or _prompt_cookie()
+        cookie_text = _edit_cookie_file()
         if not cookie_text:
-            console.print(Panel.fit(
-                "[yellow]没有读到 Cookie[/yellow]\n\n"
-                "可以这样操作:\n"
-                "  1. 在浏览器里复制完整 Cookie（Ctrl+C）\n"
-                "  2. 回到终端运行 python dy.py --set-cookie，直接回车即可从剪贴板读取\n"
-                "  3. 或者把 Cookie 直接粘贴到提示符后面再回车"
-            ))
+            console.print(
+                "[yellow]没有读到 Cookie[/yellow]\n"
+                "先在 douyin.com 的开发者工具里复制完整 Cookie，再运行 "
+                "python dy.py --set-cookie 写入 dy.txt。"
+            )
             return
         jar = parse_cookie(cookie_text)
         if not jar:
@@ -1480,10 +1486,8 @@ def run(args: argparse.Namespace) -> None:
         return
     if pick_uifid(parse_cookie(cookie)) is None:
         console.print(
-            Panel.fit(
-                "[yellow]当前 Cookie 里没有 UIFID_TEMP / UIFID[/yellow]\n"
-                "被签名保护的接口（含作品详情）会被拒绝，请重新复制完整 Cookie。"
-            )
+            "[yellow]当前 Cookie 里没有 UIFID_TEMP / UIFID，签名接口会被拒绝；"
+            "如遇失败请重新运行 dy.py --set-cookie[/yellow]"
         )
 
     if not input_text:
@@ -1504,7 +1508,7 @@ def run(args: argparse.Namespace) -> None:
 
     data = asyncio.run(parse_video(vid, cookie=cookie))
     if data is None:
-        console.print(Panel.fit(_COOKIE_HELP))
+        # 失败原因已在 parse_video 里打印，这里不再重复提示设置 Cookie
         return
 
     console.print(f"类型：[yellow bold]{data['type']}[/yellow bold]  时长：[yellow]{data['duration']}[/yellow]")
